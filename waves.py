@@ -1,14 +1,23 @@
-from collections import namedtuple
+import argparse
+import base64
+import fcntl
+import multiprocessing
+import os
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import time
+from collections import deque, namedtuple
 
-import imageio_ffmpeg
 import numpy as np
 from numpy import abs, cos, exp, sin
 from numpy import maximum as hi
-from PIL import Image, ImageChops, ImageDraw, ImageFont
-from scipy.ndimage import gaussian_filter
 
 
 FPS = 60
+TERM_FPS = 24
 SECONDS = 14
 COLS, ROWS = 135, 160
 SWELL = (2, 47)
@@ -17,13 +26,27 @@ FOAM = " .:~+oxO08@"
 
 Page = namedtuple("Page", "letters rgb")
 rng = np.random.default_rng(218493)
-Y, X = np.indices((160, 135), dtype="f")
-X = X - 67
-Y = (Y - 79.5) * 1.5
-S = 0.607 * X - 0.795 * Y
-D = 0.795 * X + 0.607 * Y
-seed, grain, glint, lit, frag = rng.random((5, *S.shape), dtype="f")
 field = rng.uniform(-1, 1, (256, 256)).astype("f")
+
+# Runtime grid state (initialized by configure_grid)
+GRID_COLS = COLS
+GRID_ROWS = ROWS
+ASPECT = 1.5
+UNIT = 1.0
+CX = 67.0
+CY = 79.5
+COS_A = 0.607
+SIN_A = 0.795
+D_CENTER = 0.0
+LANDSCAPE = False
+
+Y = X = S = D = None
+seed = grain = glint = lit = frag = None
+bevel = phase = coarse = None
+ripples = dune = sandshine = fringe = bed = None
+pos = emission = life = kicks = cross = spark = None
+p_bevel = p_phase = p_coarse = None
+col = by = None
 
 
 def smooth(v):
@@ -72,11 +95,85 @@ def page(letters, rgb):
     )
 
 
-bevel = (
-    3.8 * sin(0.083 * S + 0.6) + 2.7 * sin(0.141 * S - 1.7) + 2.3 * noise(S / 14, 4.1)
-)
-phase = 0.0049 * S + 0.16 * sin(S * 0.056 + 1.7) + 0.033 * sin(S * 0.3)
-coarse = noise(S / 6, 2.3)
+def shore_profile(s):
+    bev = (
+        3.8 * sin(0.083 * s + 0.6)
+        + 2.7 * sin(0.141 * s - 1.7)
+        + 2.3 * noise(s / 14, 4.1)
+    )
+    ph = 0.0049 * s + 0.16 * sin(s * 0.056 + 1.7) + 0.033 * sin(s * 0.3)
+    cr = noise(s / 6, 2.3)
+    return bev, ph, cr
+
+
+def configure_grid(cols=COLS, rows=ROWS, landscape=False, aspect=None):
+    global GRID_COLS, GRID_ROWS, ASPECT, UNIT, CX, CY, COS_A, SIN_A, D_CENTER, LANDSCAPE
+    global Y, X, S, D, seed, grain, glint, lit, frag
+    global bevel, phase, coarse
+    global ripples, dune, sandshine, fringe, bed
+    global pos, emission, life, kicks, cross, spark
+    global p_bevel, p_phase, p_coarse, col, by
+
+    cols = max(20, int(cols))
+    rows = max(10, int(rows))
+    GRID_COLS, GRID_ROWS = cols, rows
+    LANDSCAPE = landscape
+    CX = (cols - 1) / 2.0
+    CY = (rows - 1) / 2.0
+
+    if landscape:
+        ASPECT = 2.0 if aspect is None else float(aspect)
+        angle = np.deg2rad(16.0)
+        COS_A = float(np.cos(angle))
+        SIN_A = float(np.sin(angle))
+        D_CENTER = 10.0
+        UNIT = 108.0 / max(1.0, rows * ASPECT)
+    else:
+        ASPECT = 1.5 if aspect is None else float(aspect)
+        COS_A = 0.607
+        SIN_A = 0.795
+        D_CENTER = 0.0
+        UNIT = 1.0
+
+    grid_rng = np.random.default_rng(218493)
+    gy, gx = np.indices((rows, cols), dtype="f")
+    X = (gx - CX) * UNIT
+    Y = (gy - CY) * ASPECT * UNIT
+    S = COS_A * X - SIN_A * Y
+    D = SIN_A * X + COS_A * Y + D_CENTER
+    seed, grain, glint, lit, frag = grid_rng.random((5, *S.shape), dtype="f")
+
+    bevel, phase, coarse = shore_profile(S)
+
+    ripples = noise(0.064 * S, 0.28 * D + 0.85 * sin(S * 0.093))
+    dune = noise(0.046 * S, 0.075 * D) + 0.41 * ripples + 0.2 * noise(S * 0.15, D * 0.58)
+    sandshine = 0.39 + 0.42 * grain + 0.18 * dune + 0.13 * lit
+    if landscape:
+        fringe = np.ones_like(D)
+    else:
+        fringe = step(80, 31, D + 4 * dune + 7 * grain) * step(114, 80, abs(S))
+    bed = pick(" ...'.,.:;+x", 0.08 + 0.65 * glint + 0.13 * dune)
+
+    if landscape:
+        s_span = float(max(abs(S).max(), 93.0))
+        count = int(np.clip(cols * 8, 600, 2200))
+    else:
+        s_span = 93.0
+        count = 940
+
+    pos = grid_rng.uniform(-s_span, s_span, count).astype("f")
+    p_bevel, p_phase, p_coarse = shore_profile(pos)
+    col = np.clip(np.rint(COS_A * pos / UNIT + CX).astype(int), 0, cols - 1)
+    by = np.clip(
+        np.rint((-SIN_A * pos - COS_A * D_CENTER) / (ASPECT * UNIT) + CY).astype(int),
+        0,
+        rows - 1,
+    )
+    emission = (0.24 + 1.96 * grid_rng.random(count) ** 1.36).astype("f")
+    life = grid_rng.uniform(0.23, 0.63, count).astype("f")
+    kicks = grid_rng.uniform(6, 32, count).astype("f")
+    cross = grid_rng.uniform(-11, 11, count).astype("f")
+    spark = grid_rng.random(count).astype("f")
 
 
 def pulse(t, top, start, span, retreat):
@@ -104,11 +201,7 @@ def drift(t, heights):
     return shoreline(t, heights, S, phase, bevel, coarse)
 
 
-ripples = noise(0.064 * S, 0.28 * D + 0.85 * sin(S * 0.093))
-dune = noise(0.046 * S, 0.075 * D) + 0.41 * ripples + 0.2 * noise(S * 0.15, D * 0.58)
-sandshine = 0.39 + 0.42 * grain + 0.18 * dune + 0.13 * lit
-fringe = step(80, 31, D + 4 * dune + 7 * grain) * step(114, 80, abs(S))
-bed = pick(" ...'.,.:;+x", 0.08 + 0.65 * glint + 0.13 * dune)
+
 
 
 def beach(t, edge):
@@ -155,8 +248,11 @@ def sea(t, edge, rush, foam, swell):
     )
     satin = noise(S / 8 + 0.64 * sin(3 * w), swell * 0.55 + 3 * cos(2 * w))
     streak = sin(0.81 * swell - 16 * w + 2.4 * satin)
-    ray = bell((S + 11 + 13 * sin(0.068 * D + 2 * w)) / 23)
-    offshore = step(-84, -26, D + 7 * dx) * step(122, 88, abs(S))
+    ray = bell((S + 11 + 13 * sin(0.068 * D + 2 * w)) / (36 if LANDSCAPE else 23))
+    if LANDSCAPE:
+        offshore = np.ones_like(D)
+    else:
+        offshore = step(-84, -26, D + 7 * dx) * step(122, 88, abs(S))
     shallow = step(-40, 8, D - bevel)
     wave = step(0.39, 1, streak) * step(0.04, 0.86, satin + 0.53 * glint)
     water = (
@@ -267,28 +363,30 @@ def sea(t, edge, rush, foam, swell):
         a = age[live]
         u = emission[live]
         p = pos[live]
-        bx = col[live]
-        phase0 = phase[by[live], bx]
+        phase0 = p_phase[live]
         location = u + phase0
         theta = 2 * np.pi * (location + start) / 14
         flow = step(-0.25, 0.22, location / span)
         run = -17 + top * flow * (1 - hi(0, 1 - location / span) ** 1.72)
         head = (
             run
-            + bevel[by[live], bx]
+            + p_bevel[live]
             + 2.5 * sin(0.23 * p + 2 * theta)
             + 1.2 * sin(0.59 * p - 4 * theta)
-            + 1.6 * coarse[by[live], bx]
+            + 1.6 * p_coarse[live]
         )
         speed = top * 1.72 * (1 - location / span) ** 0.72 / span
         stretch = a / life[live]
         d = head + a * (speed * 0.80 + kicks[live]) * (1 - 0.36 * stretch)
         across = p + a * cross[live]
-        x = np.rint(0.607 * across + 0.795 * d + 67).astype(int)
+        dd = d - D_CENTER
+        x = np.rint((COS_A * across + SIN_A * dd) / UNIT + CX).astype(int)
         y = np.rint(
-            (-0.795 * across + 0.607 * d - 27 * a * (life[live] - a)) / 1.5 + 79.5
+            (-SIN_A * across + COS_A * dd - 27 * a * (life[live] - a))
+            / (ASPECT * UNIT)
+            + CY
         ).astype(int)
-        inside = (x >= 0) & (x < 135) & (y >= 0) & (y < 160)
+        inside = (x >= 0) & (x < GRID_COLS) & (y >= 0) & (y < GRID_ROWS)
         x, y = x[inside], y[inside]
         factor = step(0, 0.14, stretch) * step(1, 0.46, stretch)
         spray_color = (
@@ -298,17 +396,6 @@ def sea(t, edge, rush, foam, swell):
         marks[y[keep], x[keep]] = pick("..:+*o", spark[live][inside][keep])
         rgb[y[keep], x[keep]] = spray_color[inside][keep]
     return page(marks, rgb)
-
-
-count = 940
-pos = rng.uniform(-93, 93, count)
-col = np.rint(0.607 * pos + 67).astype(int)
-by = np.rint(-0.795 * pos / 1.5 + 79.5).astype(int)
-emission = 0.24 + 1.96 * rng.random(count) ** 1.36
-life = rng.uniform(0.23, 0.63, count)
-kicks = rng.uniform(6, 32, count)
-cross = rng.uniform(-11, 11, count)
-spark = rng.random(count)
 
 
 def waves(t):
@@ -322,13 +409,150 @@ def waves(t):
     return chars, rgb
 
 
-def font(size):
-    for file in (
+def format_terminal_frame(chars, rgb):
+    # Quantize RGB slightly (step of 4) to reduce ANSI escape overhead while preserving gradients.
+    q = (rgb >> 2) << 2
+    rows_out = []
+    append_row = rows_out.append
+    q_list = q.tolist()
+    c_list = chars.tolist()
+    for crow, qrow in zip(c_list, q_list):
+        parts = []
+        append = parts.append
+        last = None
+        spaces = 0
+        for code, color in zip(crow, qrow):
+            if code == 32:
+                spaces += 1
+                continue
+            if spaces:
+                append(" " * spaces)
+                spaces = 0
+            if color != last:
+                r, g, b = color
+                append(f"\x1b[38;2;{r};{g};{b}m")
+                last = color
+            append(chr(code))
+        if spaces:
+            append(" " * spaces)
+        append_row("".join(parts))
+    return "\x1b[?2026h\x1b[H" + "\x1b[0;40m\r\n".join(rows_out) + "\x1b[?2026l"
+
+
+def _quit_key_pressed(fd):
+    if fd is None:
+        return False
+    while True:
+        ready, _, _ = select.select([fd], [], [], 0)
+        if not ready:
+            return False
+        ch = os.read(fd, 1)
+        if not ch or ch in (b"q", b"Q", b"\x03", b"\x1b"):
+            return True
+
+
+def render_terminal(fps=TERM_FPS, speed=1.0, max_frames=None):
+    is_tty = sys.stdin.isatty()
+    fd = sys.stdin.fileno() if is_tty else None
+    old_attrs = None
+    termios = None
+    tty = None
+    if is_tty:
+        import termios as _termios
+        import tty as _tty
+
+        termios = _termios
+        tty = _tty
+        old_attrs = termios.tcgetattr(fd)
+        tty.setcbreak(fd)
+
+    cols, rows = shutil.get_terminal_size((120, 36))
+    configure_grid(cols, rows, landscape=True)
+
+    out = sys.stdout
+    # Alternate screen, hide cursor, disable auto-wrap, black background, clear once.
+    out.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[40m\x1b[2J\x1b[H")
+    out.flush()
+
+    frame_dt = 1.0 / max(1.0, float(fps))
+    t0 = time.monotonic()
+    frames = 0
+    try:
+        while True:
+            loop_start = time.monotonic()
+            size = shutil.get_terminal_size((cols, rows))
+            if (size.columns, size.lines) != (cols, rows):
+                cols, rows = size.columns, size.lines
+                configure_grid(cols, rows, landscape=True)
+                out.write("\x1b[40m\x1b[2J\x1b[H")
+
+            t = (loop_start - t0) * speed
+            chars, rgb = waves(t)
+            out.write("\x1b[40m" + format_terminal_frame(chars, rgb))
+            out.flush()
+
+            frames += 1
+            if max_frames is not None and frames >= max_frames:
+                break
+            if _quit_key_pressed(fd):
+                break
+
+            sleep_for = frame_dt - (time.monotonic() - loop_start)
+            if sleep_for > 0:
+                if fd is not None:
+                    ready, _, _ = select.select([fd], [], [], sleep_for)
+                    if ready and _quit_key_pressed(fd):
+                        break
+                else:
+                    time.sleep(sleep_for)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        out.write("\x1b[?2026l\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
+        out.flush()
+        if old_attrs is not None and termios is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+
+
+def find_mono_font():
+    candidates = [
         "IBMPlexMono-Medium.ttf",
+        os.path.expanduser("~/.fonts/JetBrainsMono-Regular.ttf"),
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         "DejaVuSansMono.ttf",
         "consola.ttf",
         "Menlo.ttc",
-    ):
+    ]
+    for path in candidates:
+        if os.path.isabs(path) and os.path.isfile(path):
+            return path
+    for family in ("IBM Plex Mono:medium", "JetBrains Mono", "DejaVu Sans Mono"):
+        try:
+            res = subprocess.run(
+                ["fc-match", "-f", "%{file}", family],
+                capture_output=True,
+                text=True,
+                timeout=2,
+            )
+            found = res.stdout.strip()
+            if res.returncode == 0 and found and os.path.isfile(found):
+                return found
+        except (OSError, subprocess.SubprocessError):
+            continue
+    return None
+
+
+def font(size):
+    from PIL import ImageFont
+
+    candidates = []
+    best = find_mono_font()
+    if best:
+        candidates.append(best)
+    candidates.extend(
+        ("IBMPlexMono-Medium.ttf", "DejaVuSansMono.ttf", "consola.ttf", "Menlo.ttc")
+    )
+    for file in candidates:
         try:
             return ImageFont.truetype(file, size)
         except OSError:
@@ -336,15 +560,19 @@ def font(size):
     return ImageFont.load_default(size=size)
 
 
-def glyphs():
+def glyphs(cell_w=8, cell_h=12):
+    from PIL import Image, ImageDraw
+
     mono = font(140)
-    tile = np.zeros((128, 12, 8), np.uint8)
+    tile = np.zeros((128, cell_h, cell_w), np.uint8)
     for n in range(33, 127):
         plate = Image.new("L", (136, 192))
         ImageDraw.Draw(plate).text(
             (68, 140), chr(n), font=mono, anchor="ms", fill=255, stroke_width=2
         )
         box = plate.getbbox()
+        if not box:
+            continue
         ch = plate.crop(box)
         w = min(87, ch.width)
         h = min(128, ch.height)
@@ -357,23 +585,27 @@ def glyphs():
         blank.paste(ch.resize((w, h), Image.Resampling.LANCZOS), ((96 - w) // 2, top))
         tile[n] = np.rint(
             255
-            * (np.array(blank.resize((8, 12), Image.Resampling.BOX), dtype="f") / 255)
+            * (np.array(blank.resize((cell_w, cell_h), Image.Resampling.BOX), dtype="f") / 255)
             ** 0.7
         )
     return tile
 
 
-ATLAS = glyphs()
+def print_art(letters, ink, atlas, cell_w=8, cell_h=12, atlas_mean=None):
+    from PIL import Image, ImageChops
+    from scipy.ndimage import gaussian_filter
 
-
-def print_art(letters, ink):
-    assert letters.min() >= 32 and letters.max() <= 126
-    cells = ATLAS[letters].astype("uint16")
+    rows, cols = letters.shape
+    height, width = rows * cell_h, cols * cell_w
+    cells = atlas[letters].astype("uint16")
     pix = (cells[..., None] * ink[:, :, None, None, :] + 127) // 255
     paper = Image.fromarray(
-        pix.astype("u1").transpose(0, 2, 1, 3, 4).reshape(1920, 1080, 3)
+        pix.astype("u1").transpose(0, 2, 1, 3, 4).reshape(height, width, 3)
     )
-    light = (cells.mean((2, 3), dtype="f") / 255)[..., None] * ink
+    if atlas_mean is None:
+        light = (cells.mean((2, 3), dtype="f") / 255)[..., None] * ink
+    else:
+        light = atlas_mean[letters][..., None] * ink
     near = gaussian_filter(light, (0.76, 1.14, 0))
     far = gaussian_filter(light**2 / 255, (2.7, 4.05, 0))
     halo = Image.fromarray(
@@ -382,7 +614,351 @@ def print_art(letters, ink):
     return ImageChops.screen(paper, halo)
 
 
+def is_kitty_terminal():
+    term = os.environ.get("TERM", "").lower()
+    return bool(os.environ.get("KITTY_WINDOW_ID")) or "kitty" in term
+
+
+def get_terminal_window():
+    """Return (cols, rows, xpixel, ypixel) for stdout terminal."""
+    size = shutil.get_terminal_size((120, 36))
+    cols, rows = size.columns, size.lines
+    xpix = ypix = 0
+    if sys.stdout.isatty():
+        try:
+            import termios
+
+            packed = fcntl.ioctl(
+                sys.stdout.fileno(), termios.TIOCGWINSZ, b"\x00" * 8
+            )
+            r, c, x, y = struct.unpack("HHHH", packed)
+            if c > 0 and r > 0:
+                cols, rows = c, r
+            xpix, ypix = x, y
+        except OSError:
+            pass
+    return cols, rows, xpix, ypix
+
+
+def kitty_grid_for_terminal(xpix, ypix, res="4k"):
+    """Pick (grid_cols, grid_rows, cell_w, cell_h) for crisp landscape output."""
+    if res == "1080p":
+        cell_w, cell_h = 8, 12
+        max_w, max_h = 1920, 1080
+    elif res == "1440p":
+        cell_w, cell_h = 12, 18
+        max_w, max_h = 2560, 1440
+    else:
+        # True 4K UHD (240x90 @ 16x24 = 3840x2160 on 16:9).
+        cell_w, cell_h = 16, 24
+        max_w, max_h = 3840, 2160
+
+    if xpix > 0 and ypix > 0:
+        ar = xpix / ypix
+        # Fit within (max_w, max_h) while matching the Kitty window aspect ratio.
+        w = max_w
+        h = w / ar
+        if h > max_h:
+            h = max_h
+            w = h * ar
+        # Keep a sane landscape grid (minimum 120x45 cells).
+        grid_cols = max(120, int(round(w / cell_w)))
+        grid_rows = max(45, int(round(h / cell_h)))
+    else:
+        grid_cols = max_w // cell_w
+        grid_rows = max_h // cell_h
+    return grid_cols, grid_rows, cell_w, cell_h
+
+
+class _KittyInputReader:
+    """Separates Kitty graphics APC replies (ESC _ G ... ESC \\) from quit keys."""
+
+    def __init__(self, fd):
+        self.fd = fd
+        self.buf = bytearray()
+        self.acks = 0
+        self.errors = []
+        self.quit = False
+        self.esc_time = None
+
+    def _consume(self):
+        buf = self.buf
+        while buf:
+            if buf[0] == 0x1B:
+                if len(buf) == 1:
+                    # Wait briefly in case an APC reply starts next.
+                    if self.esc_time is None:
+                        self.esc_time = time.monotonic()
+                    return
+                self.esc_time = None
+                if buf[1:3] == b"_G":
+                    end_st = buf.find(b"\x1b\\", 3)
+                    end_bel = buf.find(b"\x07", 3)
+                    if end_st == -1 and end_bel == -1:
+                        return
+                    if end_st != -1 and (end_bel == -1 or end_st < end_bel):
+                        payload = bytes(buf[3:end_st])
+                        del buf[: end_st + 2]
+                    else:
+                        payload = bytes(buf[3:end_bel])
+                        del buf[: end_bel + 1]
+                    if b";OK" in payload:
+                        self.acks += 1
+                    else:
+                        self.errors.append(payload.decode("utf-8", "replace"))
+                        self.acks += 1
+                    continue
+                if buf[1:2] in (b"[", b"O", b"_", b"P"):
+                    # Drop generic escape sequence up to final byte.
+                    end = -1
+                    for idx in range(2, len(buf)):
+                        b = buf[idx]
+                        if buf[1] == ord("[") and 0x40 <= b <= 0x7E:
+                            end = idx + 1
+                            break
+                        if buf[1] in (ord("_"), ord("P")) and b == 0x5C and buf[idx - 1] == 0x1B:
+                            end = idx + 1
+                            break
+                        if buf[1] == ord("O") and idx >= 2:
+                            end = idx + 1
+                            break
+                    if end == -1:
+                        return
+                    del buf[:end]
+                    continue
+                # Standalone Escape key or unknown escape -> quit.
+                self.quit = True
+                del buf[:1]
+                return
+
+            ch = buf[0]
+            del buf[:1]
+            if ch in (ord("q"), ord("Q"), 0x03):
+                self.quit = True
+                return
+
+    def poll(self, timeout=0.0):
+        if self.fd is None:
+            if timeout > 0:
+                time.sleep(timeout)
+            return
+        deadline = time.monotonic() + timeout
+        while True:
+            wait = max(0.0, deadline - time.monotonic())
+            ready, _, _ = select.select([self.fd], [], [], wait)
+            if not ready:
+                if (
+                    self.buf == b"\x1b"
+                    and self.esc_time is not None
+                    and time.monotonic() - self.esc_time >= 0.05
+                ):
+                    self.quit = True
+                    self.buf.clear()
+                    self.esc_time = None
+                return
+            data = os.read(self.fd, 4096)
+            if not data:
+                self.quit = True
+                return
+            self.buf.extend(data)
+            self._consume()
+            if self.quit or timeout == 0.0:
+                return
+            # Return right away when we just want non-blocking drain.
+            if not select.select([self.fd], [], [], 0)[0]:
+                return
+
+    def wait_for_ack(self, target_acks, timeout=0.5):
+        deadline = time.monotonic() + timeout
+        while self.acks < target_acks and not self.quit:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                break
+            self.poll(rem)
+
+
+# Worker state shared via fork in render_kitty
+_KITTY_ATLAS = None
+_KITTY_ATLAS_MEAN = None
+_KITTY_CELL_W = 16
+_KITTY_CELL_H = 24
+
+
+def _kitty_render_worker(job):
+    slot_path, t = job
+    img = print_art(
+        *waves(t),
+        _KITTY_ATLAS,
+        cell_w=_KITTY_CELL_W,
+        cell_h=_KITTY_CELL_H,
+        atlas_mean=_KITTY_ATLAS_MEAN,
+    )
+    raw = img.tobytes()
+    with open(slot_path, "wb") as f:
+        f.write(raw)
+    return slot_path
+
+
+def render_kitty(fps=TERM_FPS, speed=1.0, res="4k", workers=None, max_frames=None):
+    global _KITTY_ATLAS, _KITTY_ATLAS_MEAN, _KITTY_CELL_W, _KITTY_CELL_H
+
+    cols, rows, xpix, ypix = get_terminal_window()
+    grid_cols, grid_rows, cell_w, cell_h = kitty_grid_for_terminal(xpix, ypix, res=res)
+    width = grid_cols * cell_w
+    height = grid_rows * cell_h
+
+    configure_grid(grid_cols, grid_rows, landscape=True, aspect=cell_h / cell_w)
+    atlas = glyphs(cell_w=cell_w, cell_h=cell_h)
+    atlas_mean = atlas.mean((1, 2), dtype="f") / 255.0
+
+    _KITTY_ATLAS = atlas
+    _KITTY_ATLAS_MEAN = atlas_mean
+    _KITTY_CELL_W = cell_w
+    _KITTY_CELL_H = cell_h
+
+    cpu = os.cpu_count() or 4
+    if workers is None:
+        workers = min(6, max(2, cpu - 2))
+    workers = max(1, int(workers))
+
+    shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else None
+    pid = os.getpid()
+    num_slots = workers + 2
+    slot_paths = [
+        os.path.join(shm_dir or "/tmp", f"waves-kitty-{pid}-{idx}.rgb")
+        for idx in range(num_slots)
+    ]
+    slot_b64 = [
+        base64.standard_b64encode(p.encode("utf-8")).decode("ascii")
+        for p in slot_paths
+    ]
+
+    is_tty = sys.stdin.isatty()
+    fd = sys.stdin.fileno() if is_tty else None
+    old_attrs = None
+    termios = None
+    if is_tty:
+        import termios as _termios
+        import tty as _tty
+
+        termios = _termios
+        old_attrs = termios.tcgetattr(fd)
+        _tty.setcbreak(fd)
+
+    reader = _KittyInputReader(fd)
+    out = sys.stdout
+    out.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[40m\x1b[2J\x1b[H")
+    out.flush()
+
+    pool = None
+    if workers > 1:
+        ctx = multiprocessing.get_context("fork")
+        pool = ctx.Pool(processes=workers)
+
+    frame_dt = 1.0 / max(1.0, float(fps))
+    free_slots = deque(range(num_slots))
+    in_flight = deque()
+    displayed_slot = None
+    next_seq = 0
+    sent_frames = 0
+    displayed_frames = 0
+    last_show = 0.0
+
+    def submit_next():
+        nonlocal next_seq
+        if not free_slots:
+            return
+        if max_frames is not None and next_seq >= max_frames:
+            return
+        slot = free_slots.popleft()
+        t = (next_seq * frame_dt) * speed
+        next_seq += 1
+        job = (slot_paths[slot], t)
+        if pool is not None:
+            in_flight.append((slot, pool.apply_async(_kitty_render_worker, (job,))))
+        else:
+            in_flight.append((slot, _kitty_render_worker(job)))
+
+    try:
+        # Prime pipeline immediately so all CPU cores start working together.
+        for _ in range(min(workers + 1, num_slots)):
+            submit_next()
+
+        while in_flight:
+            slot, handle = in_flight.popleft()
+            if pool is not None:
+                while not handle.ready():
+                    reader.poll(0.004)
+                    if reader.quit:
+                        break
+                if reader.quit:
+                    break
+                handle.get()
+
+            # Pace smoothly to target FPS while checking quit keys.
+            if last_show > 0:
+                while True:
+                    wait = frame_dt - (time.monotonic() - last_show)
+                    if wait <= 0:
+                        break
+                    reader.poll(min(wait, 0.01))
+                    if reader.quit:
+                        break
+                if reader.quit:
+                    break
+
+            cols, rows, _, _ = get_terminal_window()
+            # Keep filling the pipeline while Kitty uploads the current frame.
+            submit_next()
+
+            # Transmit & display in-place (image id=1, placement id=1) filling exact window.
+            out.write(
+                f"\x1b[H\x1b_Ga=T,t=f,f=24,s={width},v={height},i=1,p=1,C=1,"
+                f"c={cols},r={rows};{slot_b64[slot]}\x1b\\"
+            )
+            out.flush()
+            last_show = time.monotonic()
+            sent_frames += 1
+
+            # Wait for Kitty OK reply before recycling previous slot (prevents tearing & /dev/shm buildup).
+            if is_tty:
+                reader.wait_for_ack(sent_frames, timeout=0.5)
+            if displayed_slot is not None:
+                free_slots.append(displayed_slot)
+            displayed_slot = slot
+            displayed_frames += 1
+
+            if max_frames is not None and displayed_frames >= max_frames:
+                break
+            if reader.quit:
+                break
+            # Keep the pipeline full.
+            while len(in_flight) < workers + 1 and free_slots:
+                if max_frames is not None and next_seq >= max_frames:
+                    break
+                submit_next()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if pool is not None:
+            pool.terminate()
+            pool.join()
+        out.write("\x1b_Ga=d,d=a,q=2\x1b\\\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
+        out.flush()
+        if old_attrs is not None and termios is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+        for p in slot_paths:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 def render(filename="Waves.mp4"):
+    import imageio_ffmpeg
+
+    configure_grid(COLS, ROWS, landscape=False)
+    atlas = glyphs()
     stream = imageio_ffmpeg.write_frames(
         filename,
         (1080, 1920),
@@ -395,10 +971,63 @@ def render(filename="Waves.mp4"):
     stream.send(None)
     try:
         for frame in range(SECONDS * FPS):
-            stream.send(print_art(*waves(frame / FPS)).tobytes())
+            stream.send(print_art(*waves(frame / FPS), atlas).tobytes())
     finally:
         stream.close()
 
 
+def main():
+    parser = argparse.ArgumentParser(
+        description="Animated ASCII waves (4K Kitty graphics loop by default in Kitty)."
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--kitty",
+        action="store_true",
+        help="Force 4K Kitty graphics protocol mode (default in Kitty).",
+    )
+    mode.add_argument(
+        "--ansi",
+        action="store_true",
+        help="Force plain truecolor ANSI terminal mode.",
+    )
+    mode.add_argument(
+        "--video",
+        action="store_true",
+        help="Render portrait Waves.mp4 instead of running in the terminal.",
+    )
+    parser.add_argument(
+        "--res",
+        choices=("4k", "1440p", "1080p"),
+        default="4k",
+        help="Render resolution for Kitty mode (default: 4k).",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=None,
+        help="Parallel render worker processes for Kitty mode (default: auto).",
+    )
+    parser.add_argument(
+        "--fps",
+        type=float,
+        default=TERM_FPS,
+        help=f"Target FPS for terminal animation (default: {TERM_FPS}).",
+    )
+    parser.add_argument(
+        "--speed",
+        type=float,
+        default=1.0,
+        help="Animation speed multiplier (default: 1.0).",
+    )
+    args = parser.parse_args()
+    if args.video:
+        render()
+    elif args.kitty or (not args.ansi and is_kitty_terminal()):
+        render_kitty(fps=args.fps, speed=args.speed, res=args.res, workers=args.workers)
+    else:
+        render_terminal(fps=args.fps, speed=args.speed)
+
+
 if __name__ == "__main__":
-    render()
+    main()
