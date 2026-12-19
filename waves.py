@@ -1,6 +1,7 @@
 import argparse
 import base64
 import fcntl
+import mmap
 import multiprocessing
 import os
 import select
@@ -655,15 +656,25 @@ def kitty_grid_for_terminal(xpix, ypix, res="4k"):
 
     if xpix > 0 and ypix > 0:
         ar = xpix / ypix
-        # Fit within (max_w, max_h) while matching the Kitty window aspect ratio.
+        # Snap standard widescreen windows (16:9 / 16:10 with titlebar) to exact 16:9
+        # so the cached 4K loop is reused across maximized/resized windows.
+        if 1.55 <= ar <= 1.95:
+            grid_cols = max_w // cell_w
+            grid_rows = max_h // cell_h
+            return grid_cols, grid_rows, cell_w, cell_h
+        # Fit within (max_w, max_h) while matching unusual aspect ratios (e.g. ultrawide).
         w = max_w
         h = w / ar
         if h > max_h:
             h = max_h
             w = h * ar
-        # Keep a sane landscape grid (minimum 120x45 cells).
         grid_cols = max(120, int(round(w / cell_w)))
         grid_rows = max(45, int(round(h / cell_h)))
+        # H.264 yuv420p requires even pixel dimensions.
+        if (grid_cols * cell_w) % 2:
+            grid_cols += 1
+        if (grid_rows * cell_h) % 2:
+            grid_rows += 1
     else:
         grid_cols = max_w // cell_w
         grid_rows = max_h // cell_h
@@ -954,6 +965,302 @@ def render_kitty(fps=TERM_FPS, speed=1.0, res="4k", workers=None, max_frames=Non
                 pass
 
 
+def _kitty_render_bytes_worker(t):
+    img = print_art(
+        *waves(t),
+        _KITTY_ATLAS,
+        cell_w=_KITTY_CELL_W,
+        cell_h=_KITTY_CELL_H,
+        atlas_mean=_KITTY_ATLAS_MEAN,
+    )
+    return img.tobytes()
+
+
+def kitty_cache_path(res, width, height, fps):
+    cache_root = os.path.join(
+        os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "waves"
+    )
+    fps_tag = int(round(fps))
+    return os.path.join(cache_root, f"waves_{res}_{width}x{height}_{fps_tag}fps.mp4")
+
+
+def build_kitty_cache(
+    cache_path, grid_cols, grid_rows, cell_w, cell_h, fps=TERM_FPS, workers=None
+):
+    """Pre-render the exact 14-second seamless loop once into an MP4 cache."""
+    global _KITTY_ATLAS, _KITTY_ATLAS_MEAN, _KITTY_CELL_W, _KITTY_CELL_H
+    import imageio_ffmpeg
+
+    width = grid_cols * cell_w
+    height = grid_rows * cell_h
+    fps_int = max(1, int(round(fps)))
+    total_frames = SECONDS * fps_int
+
+    os.makedirs(os.path.dirname(cache_path), exist_ok=True)
+    tmp_path = cache_path + f".{os.getpid()}.tmp.mp4"
+
+    configure_grid(grid_cols, grid_rows, landscape=True, aspect=cell_h / cell_w)
+    atlas = glyphs(cell_w=cell_w, cell_h=cell_h)
+    atlas_mean = atlas.mean((1, 2), dtype="f") / 255.0
+    _KITTY_ATLAS = atlas
+    _KITTY_ATLAS_MEAN = atlas_mean
+    _KITTY_CELL_W = cell_w
+    _KITTY_CELL_H = cell_h
+
+    cpu = os.cpu_count() or 4
+    if workers is None:
+        workers = min(6, max(2, cpu - 2))
+    workers = max(1, int(workers))
+
+    sys.stderr.write(
+        f"Building one-time {width}x{height} {fps_int}fps seamless loop cache "
+        f"({total_frames} frames, {workers} workers)...\n"
+    )
+    sys.stderr.flush()
+
+    times = [i / fps_int for i in range(total_frames)]
+    t0 = time.monotonic()
+
+    # Fork workers BEFORE opening ffmpeg's stdin pipe so workers never inherit
+    # an extra write-end FD that would block EOF during stream.close().
+    pool = None
+    if workers > 1:
+        ctx = multiprocessing.get_context("fork")
+        pool = ctx.Pool(processes=workers)
+
+    stream = imageio_ffmpeg.write_frames(
+        tmp_path,
+        (width, height),
+        fps=fps_int,
+        codec="libx264",
+        quality=None,
+        pix_fmt_out="yuv420p",
+        macro_block_size=1,
+        output_params=["-crf", "12", "-preset", "fast", "-movflags", "+faststart"],
+    )
+    stream.send(None)
+
+    completed = False
+    try:
+        if pool is not None:
+            results = pool.imap(_kitty_render_bytes_worker, times, chunksize=1)
+        else:
+            results = (_kitty_render_bytes_worker(t) for t in times)
+
+        for idx, raw in enumerate(results, 1):
+            stream.send(raw)
+            if idx == 1 or idx % 8 == 0 or idx == total_frames:
+                elapsed = time.monotonic() - t0
+                rate = idx / max(1e-6, elapsed)
+                eta = (total_frames - idx) / max(1e-6, rate)
+                pct = 100.0 * idx / total_frames
+                sys.stderr.write(
+                    f"\r  {pct:5.1f}% ({idx}/{total_frames}) | {rate:4.1f} fps | ETA {eta:4.1f}s   "
+                )
+                sys.stderr.flush()
+        if pool is not None:
+            pool.close()
+            pool.join()
+            pool = None
+        stream.close()
+        os.replace(tmp_path, cache_path)
+        completed = True
+        size_mb = os.path.getsize(cache_path) / (1024 * 1024)
+        sys.stderr.write(
+            f"\nSaved loop cache: {cache_path} ({size_mb:.1f} MB) in {time.monotonic()-t0:.1f}s\n"
+        )
+        sys.stderr.flush()
+    finally:
+        if pool is not None:
+            pool.terminate()
+            pool.join()
+        if not completed:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _read_exact_with_quit(pipe, mv, reader):
+    """Read `len(mv)` bytes directly into preallocated memoryview while checking quit keys."""
+    pos = 0
+    total = len(mv)
+    chunk_size = 4 * 1024 * 1024
+    while pos < total:
+        end = min(total, pos + chunk_size)
+        n = pipe.readinto(mv[pos:end])
+        if not n:
+            return False
+        pos += n
+        reader.poll(0.0)
+        if reader.quit:
+            return False
+    return True
+
+
+def render_kitty_cached(
+    fps=TERM_FPS, speed=1.0, res="4k", workers=None, rebuild=False, max_frames=None
+):
+    """Play a pre-rendered seamless 14s loop in Kitty at near-zero CPU."""
+    import imageio_ffmpeg
+
+    cols, rows, xpix, ypix = get_terminal_window()
+    grid_cols, grid_rows, cell_w, cell_h = kitty_grid_for_terminal(xpix, ypix, res=res)
+    width = grid_cols * cell_w
+    height = grid_rows * cell_h
+    fps_int = max(1, int(round(fps)))
+
+    cache_path = kitty_cache_path(res, width, height, fps_int)
+    if rebuild or not os.path.isfile(cache_path) or os.path.getsize(cache_path) == 0:
+        build_kitty_cache(
+            cache_path, grid_cols, grid_rows, cell_w, cell_h, fps=fps_int, workers=workers
+        )
+
+    frame_bytes = width * height * 3
+    shm_dir = "/dev/shm" if os.path.isdir("/dev/shm") and os.access("/dev/shm", os.W_OK) else "/tmp"
+    pid = os.getpid()
+    slot_paths = [
+        os.path.join(shm_dir, f"waves-kitty-{pid}-{idx}.rgb") for idx in range(2)
+    ]
+    slot_b64 = [
+        base64.standard_b64encode(p.encode("utf-8")).decode("ascii")
+        for p in slot_paths
+    ]
+    slot_fds = []
+    slot_mmaps = []
+    slot_mvs = []
+    for p in slot_paths:
+        sfd = os.open(p, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        os.ftruncate(sfd, frame_bytes)
+        mm = mmap.mmap(sfd, frame_bytes)
+        slot_fds.append(sfd)
+        slot_mmaps.append(mm)
+        slot_mvs.append(memoryview(mm))
+
+    is_tty = sys.stdin.isatty()
+    fd = sys.stdin.fileno() if is_tty else None
+    old_attrs = None
+    termios = None
+    if is_tty:
+        import termios as _termios
+        import tty as _tty
+
+        termios = _termios
+        old_attrs = termios.tcgetattr(fd)
+        _tty.setcbreak(fd)
+
+    reader = _KittyInputReader(fd)
+    ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    proc = subprocess.Popen(
+        [
+            ffmpeg_exe,
+            "-v",
+            "quiet",
+            "-threads",
+            "4",
+            "-stream_loop",
+            "-1",
+            "-i",
+            cache_path,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+    )
+
+    out = sys.stdout
+    out.write("\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[40m\x1b[2J\x1b[H")
+    out.flush()
+
+    frame_dt = 1.0 / max(1.0, float(fps_int) * max(0.05, float(speed)))
+    slot = 0
+    sent_frames = 0
+    last_show = 0.0
+    try:
+        while True:
+            ok = _read_exact_with_quit(proc.stdout, slot_mvs[slot], reader)
+            if not ok or reader.quit:
+                break
+
+            if last_show > 0:
+                while True:
+                    wait = frame_dt - (time.monotonic() - last_show)
+                    if wait <= 0:
+                        break
+                    reader.poll(min(wait, 0.01))
+                    if reader.quit:
+                        break
+                if reader.quit:
+                    break
+
+            cols, rows, _, _ = get_terminal_window()
+            out.write(
+                f"\x1b[H\x1b_Ga=T,t=f,f=24,s={width},v={height},i=1,p=1,C=1,"
+                f"c={cols},r={rows};{slot_b64[slot]}\x1b\\"
+            )
+            out.flush()
+            last_show = time.monotonic()
+            sent_frames += 1
+
+            if is_tty:
+                reader.wait_for_ack(sent_frames, timeout=0.5)
+            slot ^= 1
+
+            if max_frames is not None and sent_frames >= max_frames:
+                break
+            if reader.quit:
+                break
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except Exception:
+                pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=1)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+        out.write("\x1b_Ga=d,d=a,q=2\x1b\\\x1b[0m\x1b[?7h\x1b[?25h\x1b[?1049l")
+        out.flush()
+        if old_attrs is not None and termios is not None:
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+        for mv in slot_mvs:
+            try:
+                mv.release()
+            except Exception:
+                pass
+        for mm in slot_mmaps:
+            try:
+                mm.close()
+            except Exception:
+                pass
+        for sfd in slot_fds:
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
+        for p in slot_paths:
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+
+
 def render(filename="Waves.mp4"):
     import imageio_ffmpeg
 
@@ -1003,6 +1310,16 @@ def main():
         help="Render resolution for Kitty mode (default: 4k).",
     )
     parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Render Kitty frames live instead of using the low-CPU cached loop.",
+    )
+    parser.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="Rebuild the cached seamless loop video before playing.",
+    )
+    parser.add_argument(
         "--workers",
         type=int,
         default=None,
@@ -1024,7 +1341,18 @@ def main():
     if args.video:
         render()
     elif args.kitty or (not args.ansi and is_kitty_terminal()):
-        render_kitty(fps=args.fps, speed=args.speed, res=args.res, workers=args.workers)
+        if args.live:
+            render_kitty(
+                fps=args.fps, speed=args.speed, res=args.res, workers=args.workers
+            )
+        else:
+            render_kitty_cached(
+                fps=args.fps,
+                speed=args.speed,
+                res=args.res,
+                workers=args.workers,
+                rebuild=args.rebuild,
+            )
     else:
         render_terminal(fps=args.fps, speed=args.speed)
 
